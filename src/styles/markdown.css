@@ -307,7 +307,18 @@
   overflow-y: hidden;
 }
 
-/* 検索マッチ箇所のハイライト */
+/* 検索マッチ箇所のハイライト（CSS Custom Highlight API 対応） */
+::highlight(search-results) {
+  background-color: var(--search-highlight);
+  color: var(--search-highlight-text);
+}
+
+::highlight(search-active) {
+  background-color: var(--search-highlight-active);
+  color: var(--search-highlight-text);
+}
+
+/* 検索マッチ箇所のハイライト（レガシーフォールバック） */
 mark.search-match {
   background-color: var(--search-highlight);
   color: var(--search-highlight-text);
@@ -318,4 +329,39 @@ mark.search-match {
 mark.search-match.active {
   background-color: var(--search-highlight-active);
   outline: 2px solid var(--text-bright);
+}
+
+/* 複数タブDOM保持用パネル制御 */
+.tab-panel-active {
+  display: block;
+}
+
+.tab-panel-hidden {
+  display: none;
+}
+
+/* 巨大ドキュメント向けオフスクリーン描画スキップ（content-visibility） */
+.markdown-body .code-block-wrapper,
+.markdown-body table,
+.markdown-body .mermaid-wrapper,
+.markdown-body .markdown-alert,
+.markdown-body blockquote {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 100px;
+}
+
+/* 印刷・PDFエクスポート時は全ブロックを必ず描画し非アクティブタブを除外 */
+@media print {
+  .tab-panel-hidden {
+    display: none !important;
+  }
+
+  .markdown-body .code-block-wrapper,
+  .markdown-body table,
+  .markdown-body .mermaid-wrapper,
+  .markdown-body .markdown-alert,
+  .markdown-body blockquote {
+    content-visibility: visible !important;
+    contain-intrinsic-size: none !important;
+  }
 }

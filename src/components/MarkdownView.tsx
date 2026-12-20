@@ -1,200 +1,229 @@
-import React, { useEffect, useState, useRef, useMemo, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import React, { useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { ResolvedTheme } from '../types/markdown';
+import {
+  sanitizeAndEnhanceDom,
+  renderMathInContainer,
+  renderMermaidInContainer,
+} from '../utils/lazyRenderers';
 
-import { TocItem } from '../types/markdown';
-import { domToReact } from '../utils/domToReact';
-
-import 'katex/dist/katex.min.css';
 import '../styles/syntax.css';
 
-
 interface MarkdownViewProps {
-  /** レンダリングするMarkdown文字列 */
-  content: string;
-  /** Markdownファイルの親ディレクトリ（ローカル相対画像の解決用） */
+  /** Rustバックエンドが生成したレンダリング済みHTML文字列 */
+  html: string;
+  /** Markdownファイルの親ディレクトリ（生HTML画像の相対解決フォールバック用） */
   parentDir: string;
+  /** KaTeX数式要素を含むかどうか */
+  hasMath: boolean;
+  /** Mermaidダイアグラムを含むかどうか */
+  hasMermaid: boolean;
+  /** 現在適用されているカラーテーマ（Mermaidテーマ連動用） */
+  resolvedTheme: ResolvedTheme;
   /** 拡大率（ズームスケール） */
   zoomLevel: number;
-  /** レンダリングされたDOMから抽出された見出しリストを親に渡すコールバック */
-  onHeadingsExtracted?: (headings: TocItem[]) => void;
+  /** このタブパネルが現在表示中かどうか */
+  isActive: boolean;
+  /** ファイル再読み込み時などにDOMを再構築するためのバージョン番号 */
+  renderVersion: number;
+  /** DOMの注入完了時に親へコンテナ参照を通知（見出しキャッシュ・検索更新用） */
+  onContainerReady?: (container: HTMLDivElement) => void;
 }
 
+const CHECK_ICON_SVG =
+  '<svg width="13" height="13" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
+const COPY_ICON_SVG =
+  '<svg width="13" height="13" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+
+const copyTimers = new WeakMap<HTMLButtonElement, number>();
+
 /**
- * ローカルの相対パス画像・絶対パス画像を非同期にBase64 Data URLへ解決して表示するコンポーネント
+ * Markdown 本文の高速直接DOMレンダリングコンポーネント
+ * - Rust (pulldown-cmark + syntect) が生成した完結HTMLを直接マウント（domToReactの3重変換を撤廃）
+ * - KaTeX / Mermaid は該当要素を含む文書でのみ動的インポート
+ * - コピーボタンやリンクはコンテナ1箇所のイベント委譲で処理
  */
-const LocalImage: React.FC<{ src?: string; alt?: string; title?: string; parentDir: string }> =
-  React.memo(({ src, alt, title, parentDir }) => {
-    const [resolvedSrc, setResolvedSrc] = useState<string>(src || '');
+export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
+  ({
+    html,
+    parentDir,
+    hasMath,
+    hasMermaid,
+    resolvedTheme,
+    zoomLevel,
+    isActive,
+    renderVersion,
+    onContainerReady,
+  }) => {
+    const containerRef = useRef<HTMLDivElement>(null);
 
+    /**
+     * HTMLの直接注入と軽量サニタイズ（同期実行でレイアウトちらつきを防止）
+     */
+    useLayoutEffect(() => {
+      const container = containerRef.current;
+      if (!container) return;
+
+      container.innerHTML = html;
+      sanitizeAndEnhanceDom(container, parentDir);
+
+      if (onContainerReady) {
+        onContainerReady(container);
+      }
+    }, [html, parentDir, renderVersion, onContainerReady]);
+
+    /**
+     * 数式 (KaTeX) の遅延ロード＆チャンク描画
+     */
     useEffect(() => {
-      let isMounted = true;
-      if (!src) return;
+      if (!hasMath) return;
+      const container = containerRef.current;
+      if (!container) return;
 
-      // Web URL (http/https) や既にData URLの場合はそのまま使用
-      if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('data:')) {
-        setResolvedSrc(src);
+      let cancelled = false;
+      renderMathInContainer(container, () => cancelled).catch((err) => {
+        console.error('KaTeX レンダリングエラー:', err);
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [html, hasMath, renderVersion]);
+
+    /**
+     * Mermaid ダイアグラムの遅延ロード＆テーマ連動SVG描画
+     */
+    useEffect(() => {
+      if (!hasMermaid || !isActive) return;
+      const container = containerRef.current;
+      if (!container) return;
+
+      let cancelled = false;
+      renderMermaidInContainer(container, resolvedTheme, () => cancelled).catch((err) => {
+        console.error('Mermaid レンダリングエラー:', err);
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [html, hasMermaid, resolvedTheme, isActive, renderVersion]);
+
+    /**
+     * イベント委譲によるコードコピーボタン＆リンククリックの高速処理
+     */
+    const handleDelegatedClick = useCallback(async (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      // 1. コードブロックのコピーボタン処理
+      const copyBtn = target.closest<HTMLButtonElement>('.code-copy-btn');
+      if (copyBtn) {
+        e.preventDefault();
+        const codeEl = copyBtn.closest('.code-block-wrapper')?.querySelector('pre code');
+        const codeText = (codeEl?.textContent || '').replace(/\n$/, '');
+
+        try {
+          await navigator.clipboard.writeText(codeText);
+          copyBtn.classList.add('copied');
+          copyBtn.innerHTML = `${CHECK_ICON_SVG}<span>コピー完了!</span>`;
+
+          const prevTimer = copyTimers.get(copyBtn);
+          if (prevTimer !== undefined) {
+            window.clearTimeout(prevTimer);
+          }
+          const nextTimer = window.setTimeout(() => {
+            if (copyBtn.isConnected) {
+              copyBtn.classList.remove('copied');
+              copyBtn.innerHTML = `${COPY_ICON_SVG}<span>コピー</span>`;
+            }
+            copyTimers.delete(copyBtn);
+          }, 2000);
+          copyTimers.set(copyBtn, nextTimer);
+        } catch (err) {
+          console.error('クリップボードへのコピーに失敗しました: ', err);
+        }
         return;
       }
 
-      // Tauri の Rust バックエンドコマンドを呼び出してローカル画像をBase64形式で取得
-      invoke<string>('read_local_asset', {
-        assetPath: src,
-        baseDir: parentDir || null,
-      })
-        .then((dataUrl) => {
-          if (isMounted) {
-            setResolvedSrc(dataUrl);
+      // 2. リンククリック処理（ページ内アンカー / 外部ブラウザ）
+      const anchor = target.closest<HTMLAnchorElement>('a[href]');
+      if (!anchor) return;
+
+      const href = anchor.getAttribute('href') || '';
+      if (!href) return;
+
+      if (href.startsWith('#')) {
+        e.preventDefault();
+        const rawId = href.substring(1);
+        let targetId = rawId;
+        try {
+          targetId = decodeURIComponent(rawId);
+        } catch {
+          targetId = rawId;
+        }
+
+        const container = containerRef.current;
+        let targetElement: HTMLElement | null = null;
+        if (container && targetId) {
+          try {
+            targetElement = container.querySelector<HTMLElement>(`#${CSS.escape(targetId)}`);
+          } catch {
+            targetElement = null;
           }
-        })
-        .catch((err) => {
-          console.warn('ローカル画像の読み込みに失敗しました:', src, err);
-          if (isMounted) {
-            setResolvedSrc(src);
-          }
-        });
+        }
+        if (!targetElement && targetId) {
+          targetElement = document.getElementById(targetId);
+        }
 
-      return () => {
-        isMounted = false;
-      };
-    }, [src, parentDir]);
-
-    return <img src={resolvedSrc} alt={alt || ''} title={title} loading="lazy" />;
-  });
-
-LocalImage.displayName = 'LocalImage';
-
-/**
- * Markdown 本文のレンダリングコンポーネント
- * Rust（pulldown-cmark）バックエンドで高速パースし、
- * GFM、KaTeX数式、Mermaidダイアグラム、シンタックスハイライト、
- * GitHub Alerts、相対画像解決を包括的に処理します。
- */
-export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
-  ({ content, parentDir, zoomLevel, onHeadingsExtracted }) => {
-    const containerRef = useRef<HTMLDivElement>(null);
-    const [renderedHtml, setRenderedHtml] = useState<string>('');
-
-    /**
-     * Rust の pulldown-cmark バックエンドを呼び出して HTML 文字列を取得
-     */
-    useEffect(() => {
-      let isMounted = true;
-
-      invoke<string>('render_markdown', { content })
-        .then((html) => {
-          if (isMounted) {
-            setRenderedHtml(html);
-          }
-        })
-        .catch((err) => {
-          console.error('Markdown のパースに失敗しました:', err);
-          if (isMounted) {
-            // エラー時のフォールバック
-            setRenderedHtml(`<pre><code>${content}</code></pre>`);
-          }
-        });
-
-      return () => {
-        isMounted = false;
-      };
-    }, [content]);
-
-    /**
-     * リンククリック時のハンドリング
-     * - ページ内アンカー（#heading）: スムーズスクロール
-     * - 外部リンク（http/https/mailto）: 外部ブラウザで安全に開く
-     */
-    const handleLinkClick = useCallback(
-      async (e: React.MouseEvent<HTMLAnchorElement>, href?: string) => {
-        if (!href) return;
-
-        if (href.startsWith('#')) {
-          e.preventDefault();
-          const targetId = decodeURIComponent(href.substring(1));
-          const targetElement = document.getElementById(targetId);
-          if (targetElement) {
+        if (targetElement) {
+          const scrollContainer = container?.closest<HTMLElement>('.preview-container');
+          if (scrollContainer) {
+            const containerRect = scrollContainer.getBoundingClientRect();
+            const targetRect = targetElement.getBoundingClientRect();
+            const scrollOffset = targetRect.top - containerRect.top + scrollContainer.scrollTop - 24;
+            scrollContainer.scrollTo({
+              top: Math.max(0, scrollOffset),
+              behavior: 'smooth',
+            });
+          } else {
             targetElement.scrollIntoView({ behavior: 'smooth' });
           }
-          return;
         }
+        return;
+      }
 
-        if (
-          href.startsWith('http://') ||
-          href.startsWith('https://') ||
-          href.startsWith('mailto:')
-        ) {
-          e.preventDefault();
-          try {
-            await openUrl(href);
-          } catch {
-            window.open(href, '_blank', 'noopener,noreferrer');
-          }
+      if (
+        href.startsWith('http://') ||
+        href.startsWith('https://') ||
+        href.startsWith('mailto:')
+      ) {
+        e.preventDefault();
+        try {
+          await openUrl(href);
+        } catch {
+          window.open(href, '_blank', 'noopener,noreferrer');
         }
-      },
-      []
-    );
-
-    /**
-     * HTML 文字列から React 要素ツリー（ReactNode配列）を生成
-     */
-    const reactElements = useMemo(() => {
-      return domToReact(renderedHtml, {
-        parentDir,
-        onLinkClick: handleLinkClick,
-        LocalImageComponent: LocalImage,
-      });
-    }, [renderedHtml, parentDir, handleLinkClick]);
-
-    /**
-     * レンダリング完了後に DOM から実際の見出し要素（h1〜h6）を直接走査・抽出し、
-     * 目次（TOC）とのリンクを構築します。
-     */
-    useEffect(() => {
-      const timer = setTimeout(() => {
-        if (!containerRef.current || !onHeadingsExtracted) return;
-
-        const headingElements = containerRef.current.querySelectorAll<HTMLElement>(
-          'h1, h2, h3, h4, h5, h6'
-        );
-
-        const items: TocItem[] = [];
-        headingElements.forEach((el, index) => {
-          if (!el.id) {
-            el.id = `heading-auto-${index + 1}`;
-          }
-          const level = parseInt(el.tagName.replace('H', ''), 10) || 1;
-          const text = el.textContent?.trim() || `セクション ${index + 1}`;
-
-          items.push({
-            id: el.id,
-            text,
-            level,
-          });
-        });
-
-        // 親コンポーネントへ抽出した見出し一覧を通知
-        onHeadingsExtracted(items);
-      }, 80);
-
-      return () => clearTimeout(timer);
-    }, [reactElements, onHeadingsExtracted]);
+      }
+    }, []);
 
     return (
       <div
-        ref={containerRef}
-        className="markdown-body"
-        style={{
-          transform: `scale(${zoomLevel})`,
-          transformOrigin: 'top center',
-        }}
+        className={isActive ? 'tab-panel tab-panel-active' : 'tab-panel tab-panel-hidden'}
+        aria-hidden={!isActive}
       >
-        {reactElements}
+        <div
+          ref={containerRef}
+          className="markdown-body"
+          onClick={handleDelegatedClick}
+          style={{
+            transform: `scale(${zoomLevel})`,
+            transformOrigin: 'top center',
+          }}
+        />
       </div>
     );
   }
 );
 
 MarkdownView.displayName = 'MarkdownView';
-
-

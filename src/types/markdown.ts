@@ -11,7 +11,53 @@ export interface TocItem {
 }
 
 /**
- * Tauri バックエンドから取得するMarkdownファイルの情報
+ * Rust バックエンドが1パスで集計するドキュメント統計
+ */
+export interface DocumentStats {
+  /** UTF-8 バイトサイズ */
+  sizeBytes: number;
+  /** 単語数 */
+  wordCount: number;
+  /** 文字数 */
+  charCount: number;
+  /** 行数 */
+  lineCount: number;
+}
+
+/**
+ * Rust バックエンドのレンダリング結果
+ */
+export interface RenderedDocument {
+  /** レンダリング済みHTML文字列 */
+  html: string;
+  /** 抽出された目次一覧 */
+  toc: TocItem[];
+  /** ドキュメント統計 */
+  stats: DocumentStats;
+  /** KaTeX数式を含むかどうか */
+  hasMath: boolean;
+  /** Mermaidダイアグラムを含むかどうか */
+  hasMermaid: boolean;
+}
+
+/**
+ * 1ショット読み込み＆レンダリングコマンドの返却ペイロード
+ */
+export interface LoadedDocumentPayload {
+  /** ファイルの絶対パス */
+  path: string;
+  /** ファイル名 */
+  fileName: string;
+  /** 親ディレクトリの絶対パス */
+  parentDir: string;
+  /** 最終更新日時のタイムスタンプ（ミリ秒） */
+  lastModified: number;
+  /** レンダリング済みドキュメントデータ */
+  rendered: RenderedDocument;
+}
+
+/**
+ * Tauri バックエンドから取得するMarkdownファイルの情報（互換・表示用）
  */
 export interface MarkdownFileInfo {
   /** ファイルの絶対パス */
@@ -20,8 +66,8 @@ export interface MarkdownFileInfo {
   fileName: string;
   /** 親ディレクトリの絶対パス（相対画像パスの解決に使用） */
   parentDir: string;
-  /** ファイルのテキスト内容 */
-  content: string;
+  /** ファイルのテキスト内容（任意） */
+  content?: string;
   /** 最終更新日時のタイムスタンプ（ミリ秒） */
   lastModified: number;
 }
@@ -67,10 +113,20 @@ export interface TabItem {
   fileName: string;
   /** 親ディレクトリの絶対パス */
   parentDir: string;
-  /** ファイルのテキスト内容 */
-  content: string;
+  /** レンダリング済みHTML文字列（タブ切替キャッシュ用） */
+  renderedHtml: string;
+  /** 抽出済み目次項目一覧 */
+  toc: TocItem[];
+  /** Rust側で集計済みの統計情報 */
+  stats: DocumentStats;
+  /** KaTeX数式を含むかどうか */
+  hasMath: boolean;
+  /** Mermaid図を含むかどうか */
+  hasMermaid: boolean;
   /** 最終更新日時（ミリ秒） */
   lastModified: number;
+  /** 再読み込み等でDOMを更新するためのバージョン番号 */
+  renderVersion: number;
   /** 保存されたスクロール位置（px） */
   scrollTop?: number;
 }

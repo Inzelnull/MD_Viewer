@@ -12,12 +12,18 @@ import { WelcomeView } from './components/WelcomeView';
 
 import { sampleMarkdown } from './utils/sampleMarkdown';
 import {
+  collectSearchRanges,
+  applySearchHighlights,
+  clearSearchHighlights,
+} from './utils/documentSearch';
+import {
   MarkdownFileInfo,
   FileMetadata,
   ThemeSetting,
   ResolvedTheme,
-  TocItem,
   TabItem,
+  LoadedDocumentPayload,
+  RenderedDocument,
 } from './types/markdown';
 
 import './styles/theme.css';
@@ -28,6 +34,8 @@ import './styles/components.css';
 const THEME_STORAGE_KEY = 'md_viewer_theme_setting';
 /** 複数タブモード設定をローカルストレージに保存する際のキー名 */
 const MULTI_TAB_STORAGE_KEY = 'md_viewer_multi_tab_enabled';
+/** DOMツリーをメモリ上に保持する最大タブ数（LRU管理） */
+const MAX_MOUNTED_TABS = 10;
 
 /**
  * ファイルパスからファイル名を確実に抽出するヘルパー関数
@@ -41,54 +49,90 @@ function extractFileNameFromPath(filePath: string, fallback?: string): string {
   }
   const normalized = filePath.replace(/\\/g, '/');
   const segments = normalized.split('/').filter(Boolean);
-  return segments.length > 0 ? segments[segments.length - 1] : (fallback || 'Untitled.md');
+  return segments.length > 0 ? segments[segments.length - 1] : fallback || 'Untitled.md';
+}
+
+/**
+ * テキストを安全にHTMLエスケープするフォールバック用関数（非Tauriブラウザ環境向け）
+ */
+function escapeHtmlFallback(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * 非Tauri環境でバックエンドコマンドが失敗した場合のフォールバックレンダリング
+ */
+function createFallbackRenderedDocument(content: string): RenderedDocument {
+  const len = content.length;
+  let lines = len > 0 ? 1 : 0;
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < len; i++) {
+    const code = content.charCodeAt(i);
+    if (code === 10) lines++;
+    if (code <= 32) {
+      if (inWord) {
+        words++;
+        inWord = false;
+      }
+    } else {
+      inWord = true;
+    }
+  }
+  if (inWord) words++;
+
+  return {
+    html: `<pre><code>${escapeHtmlFallback(content)}</code></pre>`,
+    toc: [],
+    stats: {
+      sizeBytes: new TextEncoder().encode(content).length,
+      wordCount: words,
+      charCount: len,
+      lineCount: lines,
+    },
+    hasMath: false,
+    hasMermaid: false,
+  };
 }
 
 /**
  * Markdown Viewer アプリケーションのルートメインコンポーネント
- * 状態管理、Tauriネイティブ機能連携、キーボードショートカット、UIレイアウトを担当します。
+ * 状態管理、Tauriネイティブ機能連携、タブDOMキャッシュ、高速検索・スクロール追従を担当します。
  */
 export function App() {
   // -------------------------------------------------------------
   // ステート管理 (State Management)
   // -------------------------------------------------------------
 
-  /**
-   * 複数タブモードが有効かどうか
-   * 初回は localStorage から復元（デフォルト: 有効）
-   */
   const [multiTabEnabled, setMultiTabEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem(MULTI_TAB_STORAGE_KEY);
     return saved !== null ? saved === 'true' : true;
   });
 
-  /** 開いているタブの一覧 */
   const [tabs, setTabs] = useState<TabItem[]>([]);
-
-  /** 現在アクティブなタブのID */
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  /** LRU順で管理するマウント済みタブID一覧（直近アクティブだった最大10タブのDOMを保持） */
+  const [mountedTabIds, setMountedTabIds] = useState<string[]>([]);
+  const [closedTabs, setClosedTabs] = useState<TabItem[]>([]);
 
-  /** 現在アクティブなタブのデータ */
   const activeTab = useMemo(() => {
     return tabs.find((t) => t.id === activeTabId) || null;
   }, [tabs, activeTabId]);
 
-  /** 現在アクティブなMarkdownファイルの情報（互換用） */
   const currentFile: MarkdownFileInfo | null = useMemo(() => {
     if (!activeTab) return null;
     return {
       path: activeTab.filePath,
       fileName: activeTab.fileName,
       parentDir: activeTab.parentDir,
-      content: activeTab.content,
       lastModified: activeTab.lastModified,
     };
   }, [activeTab]);
 
-  /**
-   * テーマ設定（'system' | 'light' | 'dark'）
-   * 初回は localStorage から復元し、存在しない場合は 'system'（システム設定準拠）を初期値とします。
-   */
   const [themeSetting, setThemeSetting] = useState<ThemeSetting>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'system' || saved === 'light' || saved === 'dark') {
@@ -97,51 +141,83 @@ export function App() {
     return 'system';
   });
 
-  /** OSのカラーテーマがダークモードかどうか */
   const [systemIsDark, setSystemIsDark] = useState<boolean>(() => {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
   });
 
-  /** 全画面モード（Fullscreen）の状態 */
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-
-  /** プレビューの拡大縮小率（1.0 = 100%） */
   const [zoomLevel, setZoomLevel] = useState<number>(1.0);
-
-  /** 目次サイドバーの開閉状態 */
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
-
-  /** 文書内検索バーの表示状態 */
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
-
-  /** 検索クエリ文字列 */
   const [searchQuery, setSearchQuery] = useState<string>('');
-
-  /** 検索一致箇所の現在インデックス */
   const [matchIndex, setMatchIndex] = useState<number>(0);
-
-  /** 検索一致の総件数 */
   const [totalMatches, setTotalMatches] = useState<number>(0);
-
-  /** 現在スクロール位置にある見出しのID（TOCのアクティブハイライト用） */
   const [activeHeadingId, setActiveHeadingId] = useState<string>('');
-
-  /** 外部変更が検知され再読み込み待ちのファイルパス一覧 */
   const [pendingUpdatePaths, setPendingUpdatePaths] = useState<string[]>([]);
-
-  /** レンダリングされたDOMから抽出された目次項目一覧 */
-  const [tocItems, setTocItems] = useState<TocItem[]>([]);
 
   /** プレビュー領域のスクロールコンテナ参照 */
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  /** 各タブIDごとの .markdown-body DOM 参照マップ */
+  const panelContainerMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  /** アクティブタブの見出し要素キャッシュ（スクロールスパイ二分探索用） */
+  const cachedHeadingsRef = useRef<HTMLElement[]>([]);
+  /** 現在の検索一致 Range キャッシュ */
+  const searchRangesRef = useRef<Range[]>([]);
+  /** DOM更新トリガ用カウンタ（検索や見出しキャッシュ再同期に使用） */
+  const [domReadyTick, setDomReadyTick] = useState<number>(0);
+
+  /** 目次項目一覧（Rust側1パス抽出結果を直接使用） */
+  const tocItems = useMemo(() => activeTab?.toc ?? [], [activeTab]);
+
+  /**
+   * アクティブタブをLRUマウントリストの先頭に記録
+   */
+  const touchMountedTab = useCallback((tabId: string) => {
+    setMountedTabIds((prev) => {
+      if (prev[0] === tabId) return prev;
+      const next = [tabId, ...prev.filter((id) => id !== tabId)];
+      return next.slice(0, MAX_MOUNTED_TABS);
+    });
+  }, []);
+
+  /**
+   * 存在するタブ一覧とマウント済みタブリストを同期
+   */
+  useEffect(() => {
+    const validIds = new Set(tabs.map((t) => t.id));
+    setMountedTabIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      if (activeTabId && validIds.has(activeTabId) && !filtered.includes(activeTabId)) {
+        return [activeTabId, ...filtered].slice(0, MAX_MOUNTED_TABS);
+      }
+      return filtered.length === prev.length ? prev : filtered;
+    });
+    // 閉じられたタブのDOM参照をクリーンアップ
+    for (const id of Array.from(panelContainerMapRef.current.keys())) {
+      if (!validIds.has(id)) {
+        panelContainerMapRef.current.delete(id);
+      }
+    }
+  }, [tabs, activeTabId]);
+
+  /**
+   * スクロール位置を即座に復元するヘルパー（smoothアニメーションを挟まず瞬時復元）
+   */
+  const restoreScrollPosition = useCallback((targetScroll: number) => {
+    requestAnimationFrame(() => {
+      const container = previewContainerRef.current;
+      if (!container) return;
+      container.scrollTo({
+        top: Math.max(0, targetScroll),
+        behavior: 'instant' as ScrollBehavior,
+      });
+    });
+  }, []);
 
   // -------------------------------------------------------------
   // テーマ連動・永続化処理 (Theme Handling)
   // -------------------------------------------------------------
 
-  /**
-   * OSのテーマ変更（ライト/ダーク）をリアルタイム検知するリスナー
-   */
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = (e: MediaQueryListEvent) => {
@@ -152,9 +228,6 @@ export function App() {
     return () => mediaQuery.removeEventListener('change', handler);
   }, []);
 
-  /**
-   * ユーザー設定とOS状態から、実際に適用するテーマ（'light' または 'dark'）を計算
-   */
   const resolvedTheme: ResolvedTheme = useMemo(() => {
     if (themeSetting === 'system') {
       return systemIsDark ? 'dark' : 'light';
@@ -162,30 +235,20 @@ export function App() {
     return themeSetting;
   }, [themeSetting, systemIsDark]);
 
-  /**
-   * 計算されたテーマをルート要素の data-theme 属性に適用
-   */
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', resolvedTheme);
   }, [resolvedTheme]);
 
-  /**
-   * テーマ設定の変更および localStorage への永続化保存
-   */
   const handleThemeSettingChange = (newSetting: ThemeSetting) => {
     setThemeSetting(newSetting);
     localStorage.setItem(THEME_STORAGE_KEY, newSetting);
   };
 
-  /**
-   * 複数タブモードの切り替えおよび localStorage への永続化保存
-   */
   const handleToggleMultiTab = () => {
     const nextValue = !multiTabEnabled;
     setMultiTabEnabled(nextValue);
     localStorage.setItem(MULTI_TAB_STORAGE_KEY, String(nextValue));
 
-    // 複数タブが無効化された場合、現在のアクティブタブのみ残して他を閉じる
     if (!nextValue && tabs.length > 1 && activeTabId) {
       handleCloseOtherTabs(activeTabId);
     }
@@ -195,9 +258,6 @@ export function App() {
   // 全画面モード処理 (Fullscreen Handling)
   // -------------------------------------------------------------
 
-  /**
-   * 全画面モードの切り替え（Tauri ネイティブAPI および フォールバックHTML5 API）
-   */
   const handleToggleFullscreen = useCallback(async () => {
     try {
       const appWindow = getCurrentWindow();
@@ -205,51 +265,60 @@ export function App() {
       await appWindow.setFullscreen(!currentStatus);
       setIsFullscreen(!currentStatus);
     } catch {
-      // ブラウザ環境またはTauri API利用不可時のフォールバック
       if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+        document.documentElement
+          .requestFullscreen()
+          .then(() => setIsFullscreen(true))
+          .catch(() => {});
       } else {
-        document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+        document
+          .exitFullscreen()
+          .then(() => setIsFullscreen(false))
+          .catch(() => {});
       }
     }
   }, []);
 
   // -------------------------------------------------------------
-  // タブ操作 & ファイル読み込み (Tab & File Management)
+  // タブ操作 & 1ショットファイル読み込み (Tab & File Management)
   // -------------------------------------------------------------
 
-  /**
-   * 指定パスのMarkdownファイルを読み込み、タブに追加・選択する関数
-   */
   const loadFileByPath = useCallback(
     async (filePath: string) => {
       try {
-        // Rustバックエンドからファイル内容を取得
-        const rawResult = await invoke<any>('read_markdown_file', { path: filePath });
+        // 1ショット非同期コマンドで読込・パース・構文着色・TOC・統計を一括取得
+        const payload = await invoke<LoadedDocumentPayload>('open_and_render_markdown', {
+          path: filePath,
+        });
         const resolvedFileName =
-          rawResult.fileName || rawResult.file_name || extractFileNameFromPath(filePath);
-        const resolvedParentDir = rawResult.parentDir || rawResult.parent_dir || '';
-        const resolvedLastModified =
-          rawResult.lastModified || rawResult.last_modified || Date.now();
-        const content = rawResult.content || '';
+          payload.fileName || extractFileNameFromPath(filePath);
+        const resolvedParentDir = payload.parentDir || '';
+        const resolvedLastModified = payload.lastModified || Date.now();
+        const { rendered } = payload;
 
-        // 現在のスクロール位置を現在のタブに退避
-        const currentScroll = previewContainerRef.current ? previewContainerRef.current.scrollTop : 0;
+        const currentScroll = previewContainerRef.current
+          ? previewContainerRef.current.scrollTop
+          : 0;
+
+        let targetTabIdToActivate = '';
 
         setTabs((prevTabs) => {
-          // すでに同じパスのタブが開いているか確認
           const existingTab = prevTabs.find((t) => t.filePath === filePath);
           if (existingTab) {
-            setActiveTabId(existingTab.id);
-            // 最新内容に更新
+            targetTabIdToActivate = existingTab.id;
             return prevTabs.map((t) =>
               t.id === existingTab.id
                 ? {
                     ...t,
-                    content,
                     fileName: resolvedFileName,
                     parentDir: resolvedParentDir,
+                    renderedHtml: rendered.html,
+                    toc: rendered.toc,
+                    stats: rendered.stats,
+                    hasMath: rendered.hasMath,
+                    hasMermaid: rendered.hasMermaid,
                     lastModified: resolvedLastModified,
+                    renderVersion: t.renderVersion + 1,
                   }
                 : t.id === activeTabId
                 ? { ...t, scrollTop: currentScroll }
@@ -262,38 +331,46 @@ export function App() {
               ? crypto.randomUUID()
               : `tab_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
+          targetTabIdToActivate = newTabId;
+
           const newTab: TabItem = {
             id: newTabId,
             filePath,
             fileName: resolvedFileName,
             parentDir: resolvedParentDir,
-            content,
+            renderedHtml: rendered.html,
+            toc: rendered.toc,
+            stats: rendered.stats,
+            hasMath: rendered.hasMath,
+            hasMermaid: rendered.hasMermaid,
             lastModified: resolvedLastModified,
+            renderVersion: 1,
             scrollTop: 0,
           };
 
           if (multiTabEnabled) {
-            setActiveTabId(newTab.id);
             const updated = prevTabs.map((t) =>
               t.id === activeTabId ? { ...t, scrollTop: currentScroll } : t
             );
             return [...updated, newTab];
           } else {
-            // 単一モード：既存タブの監視をすべて解除し、新しいファイルのみにする
             prevTabs.forEach((t) => {
               if (t.filePath && t.filePath !== 'Demo Document') {
                 invoke('unwatch_file', { path: t.filePath }).catch(() => {});
               }
             });
-            setActiveTabId(newTab.id);
             return [newTab];
           }
         });
 
-        // 読み込んだファイルの保留更新状態をクリア
+        if (targetTabIdToActivate) {
+          setActiveTabId(targetTabIdToActivate);
+          touchMountedTab(targetTabIdToActivate);
+          restoreScrollPosition(0);
+        }
+
         setPendingUpdatePaths((prev) => prev.filter((p) => p !== filePath));
 
-        // 監視を開始
         try {
           await invoke('start_watch_file', { path: filePath });
         } catch (watchErr) {
@@ -304,12 +381,9 @@ export function App() {
         alert(`ファイルを開けませんでした: ${err}`);
       }
     },
-    [multiTabEnabled, activeTabId]
+    [multiTabEnabled, activeTabId, touchMountedTab, restoreScrollPosition]
   );
 
-  /**
-   * ネイティブOSのファイルオープンダイアログを表示
-   */
   const handleOpenFile = useCallback(async () => {
     try {
       const selectedPath = await invoke<string | null>('open_file_dialog');
@@ -322,38 +396,29 @@ export function App() {
   }, [loadFileByPath]);
 
   /**
-   * タブ切り替え処理（スクロール位置の保存と復元）
+   * タブ切り替え処理（キャッシュ済みDOMの瞬時切替＋スクロール位置復元）
    */
   const handleSelectTab = useCallback(
     (targetTabId: string) => {
       if (targetTabId === activeTabId) return;
 
-      // 現在のタブのスクロール位置を保存
-      const currentScroll = previewContainerRef.current ? previewContainerRef.current.scrollTop : 0;
+      const currentScroll = previewContainerRef.current
+        ? previewContainerRef.current.scrollTop
+        : 0;
+
       setTabs((prev) =>
         prev.map((t) => (t.id === activeTabId ? { ...t, scrollTop: currentScroll } : t))
       );
 
       setActiveTabId(targetTabId);
+      touchMountedTab(targetTabId);
 
-      // 切り替え先タブのスクロール位置を復元
       const targetTab = tabs.find((t) => t.id === targetTabId);
-      const targetScroll = targetTab?.scrollTop || 0;
-      setTimeout(() => {
-        if (previewContainerRef.current) {
-          previewContainerRef.current.scrollTop = targetScroll;
-        }
-      }, 0);
+      restoreScrollPosition(targetTab?.scrollTop || 0);
     },
-    [activeTabId, tabs]
+    [activeTabId, tabs, touchMountedTab, restoreScrollPosition]
   );
 
-  /** 閉じたタブの履歴（Ctrl+Shift+T で復元用） */
-  const [closedTabs, setClosedTabs] = useState<TabItem[]>([]);
-
-  /**
-   * タブを閉じる処理
-   */
   const handleCloseTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
       if (e) {
@@ -363,7 +428,6 @@ export function App() {
       setTabs((prevTabs) => {
         const tabToClose = prevTabs.find((t) => t.id === tabId);
         if (tabToClose) {
-          // 閉じたタブ履歴に記録（最大20件）
           setClosedTabs((prevClosed) => [...prevClosed.slice(-19), tabToClose]);
           setPendingUpdatePaths((prev) => prev.filter((p) => p !== tabToClose.filePath));
           if (tabToClose.filePath && tabToClose.filePath !== 'Demo Document') {
@@ -373,54 +437,45 @@ export function App() {
 
         const nextTabs = prevTabs.filter((t) => t.id !== tabId);
 
-        // 閉じたタブがアクティブだった場合、隣接するタブをアクティブ化
         if (activeTabId === tabId) {
           if (nextTabs.length > 0) {
             const closedIndex = prevTabs.findIndex((t) => t.id === tabId);
             const newIndex = Math.min(closedIndex, nextTabs.length - 1);
             const nextActiveTab = nextTabs[newIndex];
             setActiveTabId(nextActiveTab.id);
-            setTimeout(() => {
-              if (previewContainerRef.current) {
-                previewContainerRef.current.scrollTop = nextActiveTab.scrollTop || 0;
-              }
-            }, 0);
+            touchMountedTab(nextActiveTab.id);
+            restoreScrollPosition(nextActiveTab.scrollTop || 0);
           } else {
             setActiveTabId(null);
+            clearSearchHighlights();
           }
         }
         return nextTabs;
       });
     },
-    [activeTabId]
+    [activeTabId, touchMountedTab, restoreScrollPosition]
   );
 
-  /**
-   * 指定タブ以外のすべてのタブを閉じる処理
-   */
-  const handleCloseOtherTabs = useCallback(
-    (keepTabId: string) => {
-      setTabs((prevTabs) => {
-        const tabsToClose = prevTabs.filter((t) => t.id !== keepTabId);
-        if (tabsToClose.length > 0) {
-          setClosedTabs((prevClosed) => [...prevClosed.slice(-20 + tabsToClose.length), ...tabsToClose]);
+  const handleCloseOtherTabs = useCallback((keepTabId: string) => {
+    setTabs((prevTabs) => {
+      const tabsToClose = prevTabs.filter((t) => t.id !== keepTabId);
+      if (tabsToClose.length > 0) {
+        setClosedTabs((prevClosed) => [
+          ...prevClosed.slice(-20 + tabsToClose.length),
+          ...tabsToClose,
+        ]);
+      }
+      tabsToClose.forEach((t) => {
+        if (t.filePath && t.filePath !== 'Demo Document') {
+          invoke('unwatch_file', { path: t.filePath }).catch(() => {});
         }
-        tabsToClose.forEach((t) => {
-          if (t.filePath && t.filePath !== 'Demo Document') {
-            invoke('unwatch_file', { path: t.filePath }).catch(() => {});
-          }
-        });
-        const kept = prevTabs.filter((t) => t.id === keepTabId);
-        setActiveTabId(keepTabId);
-        return kept;
       });
-    },
-    []
-  );
+      const kept = prevTabs.filter((t) => t.id === keepTabId);
+      setActiveTabId(keepTabId);
+      return kept;
+    });
+  }, []);
 
-  /**
-   * すべてのタブを閉じる処理
-   */
   const handleCloseAllTabs = useCallback(() => {
     if (tabs.length > 0) {
       setClosedTabs((prevClosed) => [...prevClosed.slice(-20 + tabs.length), ...tabs]);
@@ -433,11 +488,9 @@ export function App() {
     });
     setTabs([]);
     setActiveTabId(null);
+    clearSearchHighlights();
   }, [tabs]);
 
-  /**
-   * タブの並び替え処理（ドラッグ＆ドロップによる順序移動）
-   */
   const handleReorderTabs = useCallback(
     (sourceTabId: string, targetTabId: string, position: 'left' | 'right' = 'left') => {
       if (sourceTabId === targetTabId) return;
@@ -463,97 +516,108 @@ export function App() {
     []
   );
 
-
-  /**
-   * 直近に閉じたタブを復元する処理 (Ctrl+Shift+T)
-   */
   const handleRestoreClosedTab = useCallback(async () => {
     if (closedTabs.length === 0) return;
 
-    // 最後に閉じたタブを取り出す
     const tabToRestore = closedTabs[closedTabs.length - 1];
     setClosedTabs((prev) => prev.slice(0, -1));
-
     if (!tabToRestore) return;
 
-    // すでに同じファイルが開かれている場合はそのタブに切り替え
     const existing = tabs.find((t) => t.filePath === tabToRestore.filePath);
     if (existing) {
       setActiveTabId(existing.id);
+      touchMountedTab(existing.id);
+      restoreScrollPosition(existing.scrollTop || 0);
       return;
     }
 
-    // ローカルファイルなら最新の内容を再読み込みして復元
     if (tabToRestore.filePath && tabToRestore.filePath !== 'Demo Document') {
       try {
-        const rawResult = await invoke<any>('read_markdown_file', {
+        const payload = await invoke<LoadedDocumentPayload>('open_and_render_markdown', {
           path: tabToRestore.filePath,
         });
         const restoredTab: TabItem = {
           id: tabToRestore.id,
           filePath: tabToRestore.filePath,
           fileName:
-            rawResult.fileName ||
-            rawResult.file_name ||
+            payload.fileName ||
             tabToRestore.fileName ||
             extractFileNameFromPath(tabToRestore.filePath),
-          parentDir: rawResult.parentDir || rawResult.parent_dir || tabToRestore.parentDir,
-          content: rawResult.content || tabToRestore.content,
-          lastModified: rawResult.lastModified || rawResult.last_modified || Date.now(),
+          parentDir: payload.parentDir || tabToRestore.parentDir,
+          renderedHtml: payload.rendered.html,
+          toc: payload.rendered.toc,
+          stats: payload.rendered.stats,
+          hasMath: payload.rendered.hasMath,
+          hasMermaid: payload.rendered.hasMermaid,
+          lastModified: payload.lastModified || Date.now(),
+          renderVersion: tabToRestore.renderVersion + 1,
           scrollTop: tabToRestore.scrollTop || 0,
         };
 
         setTabs((prev) => [...prev, restoredTab]);
         setActiveTabId(restoredTab.id);
+        touchMountedTab(restoredTab.id);
 
         try {
           await invoke('start_watch_file', { path: tabToRestore.filePath });
         } catch {}
 
-        setTimeout(() => {
-          if (previewContainerRef.current) {
-            previewContainerRef.current.scrollTop = restoredTab.scrollTop || 0;
-          }
-        }, 0);
+        restoreScrollPosition(restoredTab.scrollTop || 0);
         return;
       } catch (err) {
         console.warn('復元対象ファイルの読み込みに失敗しました（保存データで復元します）:', err);
       }
     }
 
-    // デモ文書またはファイル読み込みフォールバック
     setTabs((prev) => [...prev, tabToRestore]);
     setActiveTabId(tabToRestore.id);
-    setTimeout(() => {
-      if (previewContainerRef.current) {
-        previewContainerRef.current.scrollTop = tabToRestore.scrollTop || 0;
-      }
-    }, 0);
-  }, [closedTabs, tabs]);
+    touchMountedTab(tabToRestore.id);
+    restoreScrollPosition(tabToRestore.scrollTop || 0);
+  }, [closedTabs, tabs, touchMountedTab, restoreScrollPosition]);
 
   /**
-   * デモ用サンプルMarkdownの読み込み
+   * デモ用サンプルMarkdownの非同期レンダリング＆読み込み
    */
-  const handleLoadSample = useCallback(() => {
+  const handleLoadSample = useCallback(async () => {
     const sampleTabId = 'demo-sample-tab';
+    const existing = tabs.find((t) => t.id === sampleTabId);
+    if (existing) {
+      setActiveTabId(sampleTabId);
+      touchMountedTab(sampleTabId);
+      restoreScrollPosition(existing.scrollTop || 0);
+      return;
+    }
+
+    let rendered: RenderedDocument;
+    try {
+      rendered = await invoke<RenderedDocument>('render_markdown_document', {
+        content: sampleMarkdown,
+        baseDir: null,
+      });
+    } catch {
+      rendered = createFallbackRenderedDocument(sampleMarkdown);
+    }
+
     const sampleTab: TabItem = {
       id: sampleTabId,
       filePath: 'Demo Document',
       fileName: 'Demo_Markdown_Preview.md',
       parentDir: '',
-      content: sampleMarkdown,
+      renderedHtml: rendered.html,
+      toc: rendered.toc,
+      stats: rendered.stats,
+      hasMath: rendered.hasMath,
+      hasMermaid: rendered.hasMermaid,
       lastModified: Date.now(),
+      renderVersion: 1,
       scrollTop: 0,
     };
 
     setTabs((prevTabs) => {
-      const existing = prevTabs.find((t) => t.id === sampleTabId);
-      if (existing) {
-        setActiveTabId(sampleTabId);
+      if (prevTabs.some((t) => t.id === sampleTabId)) {
         return prevTabs;
       }
       if (multiTabEnabled) {
-        setActiveTabId(sampleTab.id);
         return [...prevTabs, sampleTab];
       } else {
         prevTabs.forEach((t) => {
@@ -561,27 +625,26 @@ export function App() {
             invoke('unwatch_file', { path: t.filePath }).catch(() => {});
           }
         });
-        setActiveTabId(sampleTab.id);
         return [sampleTab];
       }
     });
-  }, [multiTabEnabled]);
+    setActiveTabId(sampleTabId);
+    touchMountedTab(sampleTabId);
+    restoreScrollPosition(0);
+  }, [tabs, multiTabEnabled, touchMountedTab, restoreScrollPosition]);
 
   /**
    * ファイルオープン要求のリスナー設定および起動時保留ファイルの一括読み込み
-   * macOS の Finder ダブルクリック（Apple Events）および Windows のファイル関連付け／シングルインスタンス連携を処理
    */
   useEffect(() => {
     let isMounted = true;
 
-    // 1. まず実行中のファイルオープンイベントリスナーを登録
     const unlistenPromise = listen<string>('open-file-requested', async (event) => {
       if (event.payload && isMounted) {
         await loadFileByPath(event.payload);
       }
     });
 
-    // 2. リスナー登録後、起動時に保留されていたファイル（ダブルクリック起動等）を一括取得して読み込み
     const fetchPendingFiles = async () => {
       try {
         const files = await invoke<string[]>('get_pending_files');
@@ -596,7 +659,6 @@ export function App() {
 
     fetchPendingFiles();
 
-    // macOS の起動時イベント到着遅延を考慮した再確認（初回マウント直後のフォールバック）
     const timer = setTimeout(() => {
       if (isMounted) {
         fetchPendingFiles();
@@ -611,36 +673,40 @@ export function App() {
   }, [loadFileByPath]);
 
   /**
-   * 現在アクティブなファイルの最新内容を手動再読み込みする処理
+   * 現在アクティブなファイルの最新内容を1ショットで再読み込み
    */
   const handleReloadCurrentFile = useCallback(async () => {
     if (!currentFile || !currentFile.path || currentFile.path === 'Demo Document') return;
 
     try {
-      const freshData = await invoke<any>('read_markdown_file', {
+      const payload = await invoke<LoadedDocumentPayload>('open_and_render_markdown', {
         path: currentFile.path,
       });
       const resolvedFileName =
-        freshData.fileName || freshData.file_name || extractFileNameFromPath(currentFile.path);
-      const resolvedParentDir = freshData.parentDir || freshData.parent_dir || '';
-      const resolvedLastModified =
-        freshData.lastModified || freshData.last_modified || Date.now();
+        payload.fileName || extractFileNameFromPath(currentFile.path);
+      const resolvedParentDir = payload.parentDir || '';
+      const resolvedLastModified = payload.lastModified || Date.now();
+      const { rendered } = payload;
 
       setTabs((prevTabs) =>
         prevTabs.map((tab) =>
           tab.filePath === currentFile.path
             ? {
                 ...tab,
-                content: freshData.content || '',
                 fileName: resolvedFileName,
                 parentDir: resolvedParentDir,
+                renderedHtml: rendered.html,
+                toc: rendered.toc,
+                stats: rendered.stats,
+                hasMath: rendered.hasMath,
+                hasMermaid: rendered.hasMermaid,
                 lastModified: resolvedLastModified,
+                renderVersion: tab.renderVersion + 1,
               }
             : tab
         )
       );
 
-      // 更新保留パスから除外
       setPendingUpdatePaths((prev) => prev.filter((p) => p !== currentFile.path));
     } catch (err) {
       console.error('ファイルの再読み込みに失敗しました:', err);
@@ -649,8 +715,6 @@ export function App() {
 
   /**
    * Tauriバックエンドからのファイル変更（file-changed）イベントを購読
-   * 外部エディタで保存されたら該当ファイルパスを保留リストに追加し、
-   * 「ファイル更新あり（クリックで再読み込み）」バッジを表示します。
    */
   useEffect(() => {
     const unlistenPromise = listen<string>('file-changed', (event) => {
@@ -692,67 +756,63 @@ export function App() {
   }, [loadFileByPath]);
 
   // -------------------------------------------------------------
-  // メタデータ統計計算 (Metadata Statistics)
+  // メタデータ統計（Rust 1パス集計結果をそのまま参照・ゼロ計算）
   // -------------------------------------------------------------
 
-  /**
-   * ファイルのサイズ、単語数、文字数、行数、更新日時の統計を算出（ゼロアロケーション・単一パス集計）
-   */
   const metadata: FileMetadata | null = useMemo(() => {
-    if (!currentFile) return null;
-    const content = currentFile.content;
-    const len = content.length;
-    let lines = len > 0 ? 1 : 0;
-    let words = 0;
-    let inWord = false;
-
-    for (let i = 0; i < len; i++) {
-      const code = content.charCodeAt(i);
-      if (code === 10) {
-        // LF '\n'
-        lines++;
-      }
-      if (code <= 32) {
-        // 空白文字
-        if (inWord) {
-          words++;
-          inWord = false;
-        }
-      } else {
-        inWord = true;
-      }
-    }
-    if (inWord) {
-      words++;
-    }
-
-    const size = new TextEncoder().encode(content).length;
-    const date = new Date(currentFile.lastModified || Date.now());
-
+    if (!activeTab) return null;
+    const date = new Date(activeTab.lastModified || Date.now());
     return {
-      sizeBytes: size,
-      wordCount: words,
-      charCount: len,
-      lineCount: lines,
+      sizeBytes: activeTab.stats.sizeBytes,
+      wordCount: activeTab.stats.wordCount,
+      charCount: activeTab.stats.charCount,
+      lineCount: activeTab.stats.lineCount,
       lastModifiedFormatted: date.toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
       }),
     };
-  }, [currentFile]);
+  }, [activeTab]);
 
   // -------------------------------------------------------------
-  // スクロール追従 & 目次ジャンプ処理 (Scroll Spy & Jump)
+  // 見出しキャッシュ更新 & 二分探索スクロール追従 (O(log N) Scroll Spy)
   // -------------------------------------------------------------
 
   /**
-   * スクロール位置に応じて、現在閲覧中の見出しを判定してTOCをアクティブ化
-   * requestAnimationFrame によるスロットリングと不要な再レンダリングの抑止
+   * アクティブパネルの DOM 参照と見出し要素キャッシュを更新
+   */
+  const syncActiveHeadingsCache = useCallback(() => {
+    if (!activeTabId) {
+      cachedHeadingsRef.current = [];
+      return;
+    }
+    const activePanel = panelContainerMapRef.current.get(activeTabId);
+    if (!activePanel) {
+      cachedHeadingsRef.current = [];
+      return;
+    }
+    cachedHeadingsRef.current = Array.from(
+      activePanel.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')
+    );
+  }, [activeTabId]);
+
+  useEffect(() => {
+    syncActiveHeadingsCache();
+    setActiveHeadingId((prev) => {
+      if (tocItems.length === 0) return '';
+      if (tocItems.some((item) => item.id === prev)) return prev;
+      return tocItems[0].id;
+    });
+  }, [activeTabId, domReadyTick, tocItems, syncActiveHeadingsCache]);
+
+  /**
+   * スクロール位置に応じた見出しのアクティブ化
+   * キャッシュ済み見出し配列に対する二分探索 O(log N) + requestAnimationFrame スロットリング
    */
   useEffect(() => {
     const container = previewContainerRef.current;
-    if (!container || !currentFile) return;
+    if (!container || !activeTabId) return;
 
     let rafId: number | null = null;
 
@@ -761,21 +821,25 @@ export function App() {
 
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        const headings = container.querySelectorAll('h1, h2, h3, h4, h5, h6');
+        const headings = cachedHeadingsRef.current;
         if (headings.length === 0) return;
 
         const scrollTop = container.scrollTop + 80;
-        let currentActive = '';
+        let low = 0;
+        let high = headings.length - 1;
+        let bestIdx = -1;
 
-        for (let i = 0; i < headings.length; i++) {
-          const heading = headings[i] as HTMLElement;
-          if (scrollTop >= heading.offsetTop) {
-            currentActive = heading.id;
+        while (low <= high) {
+          const mid = (low + high) >>> 1;
+          if (headings[mid].offsetTop <= scrollTop) {
+            bestIdx = mid;
+            low = mid + 1;
           } else {
-            break;
+            high = mid - 1;
           }
         }
 
+        const currentActive = bestIdx >= 0 ? headings[bestIdx].id : headings[0].id;
         if (currentActive) {
           setActiveHeadingId((prev) => (prev === currentActive ? prev : currentActive));
         }
@@ -789,105 +853,108 @@ export function App() {
         cancelAnimationFrame(rafId);
       }
     };
-  }, [currentFile]);
+  }, [activeTabId]);
 
   /**
-   * MarkdownView から抽出された見出しリストを受信
-   * 前回と完全に一致する場合はステート更新をスキップして不要な再描画を抑止
+   * 目次項目クリック時にアクティブパネル内の該当見出しへ正確にスムーズスクロール
    */
-  const handleHeadingsExtracted = useCallback((newItems: TocItem[]) => {
-    setTocItems((prev) => {
-      if (
-        prev.length === newItems.length &&
-        prev.every(
-          (item, i) =>
-            item.id === newItems[i].id &&
-            item.text === newItems[i].text &&
-            item.level === newItems[i].level
-        )
-      ) {
-        return prev;
+  const handleSelectHeading = useCallback(
+    (id: string) => {
+      const container = previewContainerRef.current;
+      if (!container || !activeTabId) return;
+
+      const activePanel = panelContainerMapRef.current.get(activeTabId);
+      let target: HTMLElement | null = null;
+      if (activePanel) {
+        try {
+          target = activePanel.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+        } catch {
+          target = null;
+        }
       }
-      return newItems;
-    });
-  }, []);
+      if (!target) {
+        target = document.getElementById(id);
+      }
 
-  /**
-   * 目次項目クリック時に対象の見出し位置へ正確にスムーズスクロールする処理
-   */
-  const handleSelectHeading = useCallback((id: string) => {
-    const container = previewContainerRef.current;
-    const target = document.getElementById(id);
-    if (target && container) {
-      const containerRect = container.getBoundingClientRect();
-      const targetRect = target.getBoundingClientRect();
-      // 上部余白（24px）を空けてスクロール
-      const scrollOffset = targetRect.top - containerRect.top + container.scrollTop - 24;
+      if (target) {
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const scrollOffset = targetRect.top - containerRect.top + container.scrollTop - 24;
 
-      container.scrollTo({
-        top: Math.max(0, scrollOffset),
-        behavior: 'smooth',
-      });
-      setActiveHeadingId(id);
-    }
-  }, []);
+        container.scrollTo({
+          top: Math.max(0, scrollOffset),
+          behavior: 'smooth',
+        });
+        setActiveHeadingId(id);
+      }
+    },
+    [activeTabId]
+  );
 
   // -------------------------------------------------------------
-  // 文書内検索処理 (Search Navigation)
+  // 文書内高速検索 (TreeWalker + CSS Custom Highlight API)
   // -------------------------------------------------------------
 
-  /**
-   * 検索文字列が変更された際の一致件数集計
-   */
   useEffect(() => {
-    if (!searchQuery.trim() || !previewContainerRef.current) {
+    if (!searchOpen || !searchQuery.trim() || !activeTabId) {
+      searchRangesRef.current = [];
       setTotalMatches(0);
       setMatchIndex(0);
+      clearSearchHighlights();
       return;
     }
 
-    try {
-      const text = previewContainerRef.current.innerText || '';
-      const escapedQuery = searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const matches = text.match(new RegExp(escapedQuery, 'gi'));
-      const count = matches ? matches.length : 0;
-      setTotalMatches(count);
-      setMatchIndex(count > 0 ? 0 : 0);
-    } catch {
+    const activePanel = panelContainerMapRef.current.get(activeTabId);
+    if (!activePanel) {
+      searchRangesRef.current = [];
       setTotalMatches(0);
       setMatchIndex(0);
+      clearSearchHighlights();
+      return;
     }
-  }, [searchQuery, currentFile]);
 
-  /**
-   * 次の一致箇所へ移動 (Enter / 下矢印)
-   */
+    const ranges = collectSearchRanges(activePanel, searchQuery);
+    searchRangesRef.current = ranges;
+    setTotalMatches(ranges.length);
+    setMatchIndex(0);
+    applySearchHighlights(ranges, 0, previewContainerRef.current, ranges.length > 0);
+  }, [searchOpen, searchQuery, activeTabId, domReadyTick]);
+
   const handleSearchNext = useCallback(() => {
-    if (!searchQuery) return;
-    if (typeof window !== 'undefined' && (window as any).find) {
-      (window as any).find(searchQuery, false, false, true, false, false, false);
-      setMatchIndex((prev) => (totalMatches > 0 ? (prev + 1) % totalMatches : 0));
-    }
-  }, [searchQuery, totalMatches]);
+    const ranges = searchRangesRef.current;
+    if (ranges.length === 0) return;
 
-  /**
-   * 前の一致箇所へ移動 (Shift+Enter / 上矢印)
-   */
+    setMatchIndex((prev) => {
+      const next = (prev + 1) % ranges.length;
+      applySearchHighlights(ranges, next, previewContainerRef.current, true);
+      return next;
+    });
+  }, []);
+
   const handleSearchPrev = useCallback(() => {
-    if (!searchQuery) return;
-    if (typeof window !== 'undefined' && (window as any).find) {
-      (window as any).find(searchQuery, false, true, true, false, false, false);
-      setMatchIndex((prev) => (totalMatches > 0 ? (prev - 1 + totalMatches) % totalMatches : 0));
-    }
-  }, [searchQuery, totalMatches]);
+    const ranges = searchRangesRef.current;
+    if (ranges.length === 0) return;
 
+    setMatchIndex((prev) => {
+      const next = (prev - 1 + ranges.length) % ranges.length;
+      applySearchHighlights(ranges, next, previewContainerRef.current, true);
+      return next;
+    });
+  }, []);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    clearSearchHighlights();
+  }, []);
 
   // -------------------------------------------------------------
   // ズーム & 印刷 (Zoom & Print)
   // -------------------------------------------------------------
 
-  const handleZoomIn = () => setZoomLevel((z) => Math.min(2.0, parseFloat((z + 0.1).toFixed(1))));
-  const handleZoomOut = () => setZoomLevel((z) => Math.max(0.6, parseFloat((z - 0.1).toFixed(1))));
+  const handleZoomIn = () =>
+    setZoomLevel((z) => Math.min(2.0, parseFloat((z + 0.1).toFixed(1))));
+  const handleZoomOut = () =>
+    setZoomLevel((z) => Math.max(0.6, parseFloat((z - 0.1).toFixed(1))));
   const handleZoomReset = () => setZoomLevel(1.0);
   const handlePrint = () => window.print();
 
@@ -906,7 +973,11 @@ export function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
         e.preventDefault();
         handleRestoreClosedTab();
-      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === 'o' || e.key.toLowerCase() === 't')) {
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        (e.key.toLowerCase() === 'o' || e.key.toLowerCase() === 't')
+      ) {
         e.preventDefault();
         handleOpenFile();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
@@ -933,7 +1004,10 @@ export function App() {
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setSearchOpen((prev) => !prev);
+        setSearchOpen((prev) => {
+          if (prev) clearSearchHighlights();
+          return !prev;
+        });
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
@@ -965,6 +1039,23 @@ export function App() {
     handleSelectTab,
   ]);
 
+  /**
+   * マウント対象タブの一覧（LRU上限内のタブのみDOM保持）
+   */
+  const mountedTabs = useMemo(() => {
+    const mountedSet = new Set(mountedTabIds);
+    if (activeTabId) mountedSet.add(activeTabId);
+    return tabs.filter((tab) => mountedSet.has(tab.id));
+  }, [tabs, mountedTabIds, activeTabId]);
+
+  /**
+   * 各タブのDOM参照登録コールバック（タブIDごとに安定化）
+   */
+  const handleTabContainerReady = useCallback((tabId: string, container: HTMLDivElement) => {
+    panelContainerMapRef.current.set(tabId, container);
+    setDomReadyTick((tick) => tick + 1);
+  }, []);
+
   // -------------------------------------------------------------
   // JSX レンダリング (Render)
   // -------------------------------------------------------------
@@ -977,7 +1068,12 @@ export function App() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         onOpenFile={handleOpenFile}
-        onOpenSearch={() => setSearchOpen((prev) => !prev)}
+        onOpenSearch={() =>
+          setSearchOpen((prev) => {
+            if (prev) clearSearchHighlights();
+            return !prev;
+          })
+        }
         multiTabEnabled={multiTabEnabled}
         onToggleMultiTab={handleToggleMultiTab}
         themeSetting={themeSetting}
@@ -1006,7 +1102,6 @@ export function App() {
 
         {/* 右側：タブバー + Markdownプレビュー表示領域 */}
         <div className="content-area">
-          {/* 複数タブバー */}
           {multiTabEnabled && tabs.length > 0 && (
             <TabBar
               tabs={tabs}
@@ -1027,7 +1122,7 @@ export function App() {
             {/* 文書内検索バー (Ctrl+F) */}
             <SearchBar
               isOpen={searchOpen}
-              onClose={() => setSearchOpen(false)}
+              onClose={handleCloseSearch}
               query={searchQuery}
               onQueryChange={setSearchQuery}
               onNext={handleSearchNext}
@@ -1036,35 +1131,55 @@ export function App() {
               totalMatches={totalMatches}
             />
 
-            {/* ファイル表示 or ウェルカム初期画面 */}
-            {currentFile ? (
-              <MarkdownView
-                content={currentFile.content}
-                parentDir={currentFile.parentDir}
-                zoomLevel={zoomLevel}
-                onHeadingsExtracted={handleHeadingsExtracted}
-              />
+            {/* マウント済みタブパネル群（LRU DOM保持でタブ切替を瞬時化） */}
+            {activeTab ? (
+              mountedTabs.map((tab) => (
+                <TabMarkdownPanel
+                  key={tab.id}
+                  tab={tab}
+                  isActive={tab.id === activeTabId}
+                  resolvedTheme={resolvedTheme}
+                  zoomLevel={zoomLevel}
+                  onReady={handleTabContainerReady}
+                />
+              ))
             ) : (
               <WelcomeView
                 onOpenFile={handleOpenFile}
                 onLoadSample={handleLoadSample}
                 onDropFile={(file) => {
                   const reader = new FileReader();
-                  reader.onload = (event) => {
-                    const text = event.target?.result as string;
+                  reader.onload = async (event) => {
+                    const text = (event.target?.result as string) || '';
+                    let rendered: RenderedDocument;
+                    try {
+                      rendered = await invoke<RenderedDocument>('render_markdown_document', {
+                        content: text,
+                        baseDir: null,
+                      });
+                    } catch {
+                      rendered = createFallbackRenderedDocument(text);
+                    }
                     const manualTab: TabItem = {
                       id: `dropped_${Date.now()}`,
                       filePath: file.name,
                       fileName: file.name,
                       parentDir: '',
-                      content: text,
+                      renderedHtml: rendered.html,
+                      toc: rendered.toc,
+                      stats: rendered.stats,
+                      hasMath: rendered.hasMath,
+                      hasMermaid: rendered.hasMermaid,
                       lastModified: file.lastModified,
+                      renderVersion: 1,
                       scrollTop: 0,
                     };
                     setTabs((prev) =>
                       multiTabEnabled ? [...prev, manualTab] : [manualTab]
                     );
                     setActiveTabId(manualTab.id);
+                    touchMountedTab(manualTab.id);
+                    restoreScrollPosition(0);
                   };
                   reader.readAsText(file);
                 }}
@@ -1076,5 +1191,45 @@ export function App() {
     </div>
   );
 }
+
+interface TabMarkdownPanelProps {
+  tab: TabItem;
+  isActive: boolean;
+  resolvedTheme: ResolvedTheme;
+  zoomLevel: number;
+  onReady: (tabId: string, container: HTMLDivElement) => void;
+}
+
+/**
+ * タブごとの onReady コールバック参照を安定化し、不要なDOM再注入を完全に防止するラッパー
+ */
+const TabMarkdownPanel = ({
+  tab,
+  isActive,
+  resolvedTheme,
+  zoomLevel,
+  onReady,
+}: TabMarkdownPanelProps) => {
+  const handleReady = useCallback(
+    (container: HTMLDivElement) => {
+      onReady(tab.id, container);
+    },
+    [tab.id, onReady]
+  );
+
+  return (
+    <MarkdownView
+      html={tab.renderedHtml}
+      parentDir={tab.parentDir}
+      hasMath={tab.hasMath}
+      hasMermaid={tab.hasMermaid}
+      resolvedTheme={resolvedTheme}
+      zoomLevel={zoomLevel}
+      isActive={isActive}
+      renderVersion={tab.renderVersion}
+      onContainerReady={handleReady}
+    />
+  );
+};
 
 export default App;
